@@ -9,6 +9,7 @@ This project is a **stage-4 audio generator** for the Speech_Capture pipeline, r
 - It receives control/features from stage-3 (`Speech_Recognition_Translator`).
 - It runs a **single-channel reverse neural network** on **Core 1**.
 - It reconstructs a **16 kHz audio stream** from 40 spectral bins on **Core 0**.
+- It stores generated spectra in a **40 x 100 byte output image** (40 bins × 100 lines).
 - It outputs audio through an **8-bit GPIO DAC** (R-2R ladder or resistor network).
 - It supports spoken system prompts that can be used by robots as a voice interface.
 - It also supports the new-word learning loop, where the system can ask the user how an unrecognized word is spelled and which language it belongs to.
@@ -35,7 +36,8 @@ In addition to speech output, this stage is part of the interactive vocabulary-l
 
 - I2C slave register handling (`0x65`)
 - Register-based configuration and live data I/O
-- Spectral-bin synthesis loop at 16 kHz
+- Per-line inverse-transform rendering (`40 bins -> 256 samples`)
+- Playback pointer stepping at **62.5 lines/s** (256 samples/line)
 - 8-bit sample output across GPIO 0-7
 
 ### Core 1 (Reverse Neural Network)
@@ -129,6 +131,26 @@ Key registers:
 - `0x04` Trigger NN run
 - `0x06` Bin pointer
 - `0x07` Bin data (auto-increment)
+- `0x10` Image line pointer
+- `0x11` Image line data (40-byte row)
+- `0x12` Phoneme ID for generation
+- `0x13` Generation/training command
+- `0x14` Feedback score
+- `0x15` Training target phoneme
+
+Training flow (host-driven):
+
+1. Write one phoneme ID and trigger image generation.
+2. Read 100 lines × 40 bins from image buffer.
+3. Feed lines to `Speech_Process_8bit_relu` channel 2 for scoring.
+4. If target confidence is below 80%, write feedback and trigger one backprop step.
+5. Repeat until confidence threshold is reached.
+
+Playback conversion details:
+
+- Each image line is converted into a 256-sample audio block.
+- Output samples are stepped at 16 kHz, so each line consumes 16 ms.
+- This yields exactly **62.5 lines per second**.
 
 ---
 

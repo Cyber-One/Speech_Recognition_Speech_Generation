@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
@@ -31,6 +32,9 @@
 #define NUM_FREQ_BINS          40
 #define FREQ_MIN_HZ            500
 #define FREQ_STEP_HZ           125
+#define IMAGE_LINES            100
+#define FFT_BIN_START          8
+#define FFT_BIN_STEP           2
 
 // -------------------- Reverse NN Configuration --------------
 #define NN_INPUT_BYTES         41
@@ -54,6 +58,13 @@
 #define REG_HID_WEIGHT_VALUE   0x0D  // R/W 8-bit signed
 #define REG_FW_VERSION         0x0E  // R/O 16-bit
 #define REG_DEVICE_ADDR        0x0F  // R/O 8-bit
+#define REG_IMAGE_LINE_PTR     0x10  // R/W 16-bit (0..99)
+#define REG_IMAGE_DATA         0x11  // R/W 8-bit (40-byte row, auto-increment)
+#define REG_GEN_PHONEME        0x12  // R/W 8-bit
+#define REG_GEN_COMMAND        0x13  // W: command bits
+#define REG_TRAIN_FEEDBACK     0x14  // R/W 8-bit (0..255)
+#define REG_TRAIN_TARGET       0x15  // R/W 8-bit phoneme ID
+#define REG_PLAYBACK_LINE      0x16  // R/O 16-bit current line
 
 // Control/status bits in REG_CONTROL_STATUS
 #define CTRL_AUDIO_ENABLE      (1u << 0)
@@ -61,6 +72,11 @@
 #define CTRL_RESERVED2         (1u << 2)
 #define CTRL_RESERVED3         (1u << 3)
 #define CTRL_WRITABLE_MASK     (CTRL_AUDIO_ENABLE | CTRL_FREEZE_OUTPUT)
+
+// REG_GEN_COMMAND bits
+#define CMD_GENERATE_IMAGE     (1u << 0)
+#define CMD_BACKPROP_STEP      (1u << 1)
+#define CMD_RESET_IMAGE_PTR    (1u << 2)
 
 // Status flags in REG_STATUS_FLAGS
 #define ST_NN_BUSY             (1u << 0)
@@ -84,11 +100,25 @@ static volatile uint8_t i2c_tx_buf[4];
 static volatile uint8_t i2c_tx_len = 0;
 static volatile uint8_t i2c_tx_index = 0;
 
+static volatile uint16_t image_line_ptr = 0;
+static volatile uint8_t image_bin_ptr = 0;
+static volatile uint8_t gen_phoneme = 0x05;
+static volatile uint8_t train_feedback = 0;
+static volatile uint8_t train_target = 0x05;
+static volatile uint16_t playback_line = 0;
+static volatile uint16_t playback_sample = 0;
+static volatile uint16_t rendered_line = 0xFFFFu;
+static volatile bool generate_request_pending = false;
+static volatile bool backprop_request_pending = false;
+
 // Input feature buffer (single-channel control/features)
 static volatile uint8_t nn_input_live[NN_INPUT_BYTES];
 
 // NN output bins (0..255 magnitude)
 static volatile uint8_t spectral_bins_live[NUM_FREQ_BINS];
+static volatile uint8_t image_buffer[IMAGE_LINES][NUM_FREQ_BINS];
+static volatile uint8_t line_audio[FFT_SIZE];
+static int16_t phoneme_bias[0x2D][NUM_FREQ_BINS];
 
 // Core handoff buffers
 static volatile uint8_t nn_input_shadow[NN_INPUT_BYTES];
@@ -108,8 +138,9 @@ static volatile uint8_t out_weight_index = 0;
 static volatile uint8_t hid_weight_neuron = 0;
 static volatile uint16_t hid_weight_index = 0;
 
-// spectral synthesis state
-static float phase_acc[NUM_FREQ_BINS];
+// per-bin oscillators for iFFT-like line renderer
+static float ifft_step_cos[NUM_FREQ_BINS];
+static float ifft_step_sin[NUM_FREQ_BINS];
 
 // -------------------- Utility -------------------------------
 static inline int8_t clamp_int8(int32_t value) {
@@ -165,7 +196,26 @@ static void nn_init(void) {
 
     for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
         spectral_bins_live[bin] = 0;
-        phase_acc[bin] = 0.0f;
+        int k = FFT_BIN_START + (bin * FFT_BIN_STEP);
+        float delta = (2.0f * (float)M_PI * (float)k) / (float)FFT_SIZE;
+        ifft_step_cos[bin] = cosf(delta);
+        ifft_step_sin[bin] = sinf(delta);
+    }
+
+    for (int n = 0; n < FFT_SIZE; n++) {
+        line_audio[n] = 128;
+    }
+
+    for (int line = 0; line < IMAGE_LINES; line++) {
+        for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
+            image_buffer[line][bin] = 0;
+        }
+    }
+
+    for (int phoneme = 0; phoneme <= 0x2C; phoneme++) {
+        for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
+            phoneme_bias[phoneme][bin] = 0;
+        }
     }
 }
 
@@ -189,28 +239,84 @@ static void nn_forward(const volatile uint8_t *input, volatile uint8_t *output_b
     }
 }
 
-// -------------------- Spectral Reconstruction ---------------
-static uint8_t synthesize_next_sample_from_bins(void) {
-    float accumulator = 0.0f;
-    const float sample_rate = (float)SAMPLE_RATE_HZ;
+static void generate_image_for_phoneme(uint8_t phoneme_id) {
+    int center = (int)(phoneme_id - 0x05);
+    if (center < 0) center = 0;
+    center %= NUM_FREQ_BINS;
 
-    for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
-        float frequency_hz = (float)(FREQ_MIN_HZ + (bin * FREQ_STEP_HZ));
-        float phase_step = (2.0f * (float)M_PI * frequency_hz) / sample_rate;
-        float amplitude = ((float)spectral_bins_live[bin]) / 255.0f;
+    for (int line = 0; line < IMAGE_LINES; line++) {
+        float env = sinf(((float)(line + 1) * (float)M_PI) / (float)(IMAGE_LINES + 1));
+        if (env < 0.0f) env = 0.0f;
+        float time_mod = 0.7f + 0.3f * sinf((2.0f * (float)M_PI * (float)line / 24.0f) + ((float)phoneme_id * 0.11f));
 
-        phase_acc[bin] += phase_step;
-        if (phase_acc[bin] > (2.0f * (float)M_PI)) {
-            phase_acc[bin] -= (2.0f * (float)M_PI);
+        for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
+            int dist = abs(bin - center);
+            int profile = 255 - (dist * 18);
+            if (profile < 0) profile = 0;
+
+            float value = (float)profile * env * time_mod;
+            value += (float)phoneme_bias[phoneme_id <= 0x2C ? phoneme_id : 0x2C][bin];
+            image_buffer[line][bin] = clamp_u8((int32_t)value);
         }
-
-        accumulator += amplitude * sinf(phase_acc[bin]);
     }
 
-    // Normalize and shift to unsigned 8-bit output centered at 128.
-    float normalized = accumulator / (float)NUM_FREQ_BINS;
-    int32_t sample = (int32_t)(128.0f + (normalized * 255.0f));
-    return clamp_u8(sample);
+    playback_line = 0;
+    playback_sample = 0;
+    rendered_line = 0xFFFFu;
+}
+
+static void backprop_step_for_phoneme(uint8_t phoneme_id, uint8_t feedback) {
+    if (phoneme_id < 0x05 || phoneme_id > 0x2C) return;
+
+    int error = 204 - (int)feedback;
+    if (error <= 0) return;
+
+    int center = (int)(phoneme_id - 0x05);
+    center %= NUM_FREQ_BINS;
+
+    for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
+        int dist = abs(bin - center);
+        int step = (error / 16) - dist;
+        if (step > 6) step = 6;
+        if (step < -4) step = -4;
+
+        int32_t next = (int32_t)phoneme_bias[phoneme_id][bin] + step;
+        if (next > 127) next = 127;
+        if (next < -128) next = -128;
+        phoneme_bias[phoneme_id][bin] = (int16_t)next;
+    }
+}
+
+// -------------------- Spectral Reconstruction ---------------
+static void render_line_audio_from_image(uint16_t line_index) {
+    const volatile uint8_t *bins = image_buffer[line_index % IMAGE_LINES];
+    float osc_cos[NUM_FREQ_BINS];
+    float osc_sin[NUM_FREQ_BINS];
+
+    for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
+        osc_cos[bin] = 1.0f;
+        osc_sin[bin] = 0.0f;
+    }
+
+    for (int sample = 0; sample < FFT_SIZE; sample++) {
+        float accumulator = 0.0f;
+
+        for (int bin = 0; bin < NUM_FREQ_BINS; bin++) {
+            float amplitude = ((float)bins[bin]) / 255.0f;
+            accumulator += amplitude * osc_cos[bin];
+
+            float c = osc_cos[bin];
+            float s = osc_sin[bin];
+            osc_cos[bin] = (c * ifft_step_cos[bin]) - (s * ifft_step_sin[bin]);
+            osc_sin[bin] = (s * ifft_step_cos[bin]) + (c * ifft_step_sin[bin]);
+        }
+
+        float normalized = accumulator / (float)NUM_FREQ_BINS;
+        int32_t out = (int32_t)(128.0f + (normalized * 255.0f));
+        line_audio[sample] = clamp_u8(out);
+    }
+
+    rendered_line = (uint16_t)(line_index % IMAGE_LINES);
 }
 
 // -------------------- I2C Register Handling -----------------
@@ -302,6 +408,39 @@ static void prepare_tx_buffer_for_reg(uint8_t reg) {
             i2c_tx_len = 1;
             break;
         }
+        case REG_IMAGE_LINE_PTR: {
+            i2c_tx_buf[0] = (uint8_t)(image_line_ptr & 0xFFu);
+            i2c_tx_buf[1] = (uint8_t)((image_line_ptr >> 8) & 0xFFu);
+            i2c_tx_len = 2;
+            break;
+        }
+        case REG_IMAGE_DATA: {
+            uint16_t line = image_line_ptr % IMAGE_LINES;
+            i2c_tx_buf[0] = image_buffer[line][image_bin_ptr % NUM_FREQ_BINS];
+            i2c_tx_len = 1;
+            break;
+        }
+        case REG_GEN_PHONEME: {
+            i2c_tx_buf[0] = gen_phoneme;
+            i2c_tx_len = 1;
+            break;
+        }
+        case REG_TRAIN_FEEDBACK: {
+            i2c_tx_buf[0] = train_feedback;
+            i2c_tx_len = 1;
+            break;
+        }
+        case REG_TRAIN_TARGET: {
+            i2c_tx_buf[0] = train_target;
+            i2c_tx_len = 1;
+            break;
+        }
+        case REG_PLAYBACK_LINE: {
+            i2c_tx_buf[0] = (uint8_t)(playback_line & 0xFFu);
+            i2c_tx_buf[1] = (uint8_t)((playback_line >> 8) & 0xFFu);
+            i2c_tx_len = 2;
+            break;
+        }
         default: {
             i2c_tx_buf[0] = 0;
             i2c_tx_len = 1;
@@ -357,6 +496,51 @@ static void write_reg_byte(uint8_t reg, uint8_t value, uint8_t write_index) {
         case REG_BIN_DATA: {
             spectral_bins_live[bin_addr_ptr % NUM_FREQ_BINS] = value;
             bin_addr_ptr = (uint8_t)((bin_addr_ptr + 1u) % NUM_FREQ_BINS);
+            break;
+        }
+        case REG_IMAGE_LINE_PTR: {
+            if (write_index == 0) {
+                image_line_ptr = (image_line_ptr & 0xFF00u) | value;
+            } else if (write_index == 1) {
+                image_line_ptr = (image_line_ptr & 0x00FFu) | ((uint16_t)value << 8);
+                image_line_ptr %= IMAGE_LINES;
+                image_bin_ptr = 0;
+            }
+            break;
+        }
+        case REG_IMAGE_DATA: {
+            uint16_t line = image_line_ptr % IMAGE_LINES;
+            image_buffer[line][image_bin_ptr % NUM_FREQ_BINS] = value;
+            image_bin_ptr++;
+            if (image_bin_ptr >= NUM_FREQ_BINS) {
+                image_bin_ptr = 0;
+                image_line_ptr = (uint16_t)((image_line_ptr + 1u) % IMAGE_LINES);
+            }
+            break;
+        }
+        case REG_GEN_PHONEME: {
+            gen_phoneme = value;
+            break;
+        }
+        case REG_GEN_COMMAND: {
+            if (value & CMD_RESET_IMAGE_PTR) {
+                image_line_ptr = 0;
+                image_bin_ptr = 0;
+            }
+            if (value & CMD_GENERATE_IMAGE) {
+                generate_request_pending = true;
+            }
+            if (value & CMD_BACKPROP_STEP) {
+                backprop_request_pending = true;
+            }
+            break;
+        }
+        case REG_TRAIN_FEEDBACK: {
+            train_feedback = value;
+            break;
+        }
+        case REG_TRAIN_TARGET: {
+            train_target = value;
             break;
         }
         case REG_OUT_WEIGHT_NEURON: {
@@ -418,6 +602,13 @@ static void i2c0_irq_handler(void) {
                 i2c_tx_len = 0;
             } else if (i2c_selected_reg == REG_BIN_DATA) {
                 bin_addr_ptr = (uint8_t)((bin_addr_ptr + 1u) % NUM_FREQ_BINS);
+                i2c_tx_len = 0;
+            } else if (i2c_selected_reg == REG_IMAGE_DATA) {
+                image_bin_ptr++;
+                if (image_bin_ptr >= NUM_FREQ_BINS) {
+                    image_bin_ptr = 0;
+                    image_line_ptr = (uint16_t)((image_line_ptr + 1u) % IMAGE_LINES);
+                }
                 i2c_tx_len = 0;
             }
         }
@@ -533,6 +724,19 @@ int main(void) {
     uint32_t next_sample_time = time_us_32() + sample_period_us;
 
     while (true) {
+        if (generate_request_pending) {
+            generate_request_pending = false;
+            generate_image_for_phoneme(gen_phoneme);
+            render_line_audio_from_image(playback_line);
+        }
+
+        if (backprop_request_pending) {
+            backprop_request_pending = false;
+            backprop_step_for_phoneme(train_target, train_feedback);
+            generate_image_for_phoneme(train_target);
+            render_line_audio_from_image(playback_line);
+        }
+
         if (nn_result_ready && !(control_status & CTRL_FREEZE_OUTPUT)) {
             for (int i = 0; i < NUM_FREQ_BINS; i++) {
                 spectral_bins_live[i] = nn_output_shadow[i];
@@ -546,8 +750,20 @@ int main(void) {
             uint32_t now = time_us_32();
             if ((int32_t)(now - next_sample_time) >= 0) {
                 next_sample_time += sample_period_us;
-                uint8_t sample = synthesize_next_sample_from_bins();
+                if (rendered_line != (playback_line % IMAGE_LINES)) {
+                    render_line_audio_from_image(playback_line);
+                }
+
+                uint8_t sample = line_audio[playback_sample % FFT_SIZE];
                 write_dac_u8(sample);
+
+                if (!(control_status & CTRL_FREEZE_OUTPUT)) {
+                    playback_sample++;
+                    if (playback_sample >= FFT_SIZE) {
+                        playback_sample = 0;
+                        playback_line = (uint16_t)((playback_line + 1u) % IMAGE_LINES);
+                    }
+                }
             }
         } else {
             status_flags &= (uint16_t)~ST_AUDIO_RUNNING;

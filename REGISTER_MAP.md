@@ -25,6 +25,13 @@ All register transactions follow the same style used in `Speech_Process_8bit_rel
 | 0x0D | 8-bit  | R/W | Hidden layer weight value (signed int8)    |
 | 0x0E | 16-bit | R/O | Firmware version (`0x0100`)                |
 | 0x0F | 8-bit  | R/O | Device I2C address (`0x65`)                |
+| 0x10 | 16-bit | R/W | Image line pointer (0..99)                 |
+| 0x11 | 8-bit  | R/W | Image data (40 bins/line, auto-increment)  |
+| 0x12 | 8-bit  | R/W | Generate phoneme ID                         |
+| 0x13 | 8-bit  | W   | Generate/backprop command bits              |
+| 0x14 | 8-bit  | R/W | Training feedback score (0..255)            |
+| 0x15 | 8-bit  | R/W | Training target phoneme ID                  |
+| 0x16 | 16-bit | R/O | Current playback line (0..99)               |
 
 ---
 
@@ -71,3 +78,18 @@ All register transactions follow the same style used in `Speech_Process_8bit_rel
 3. Poll `0x01` until `ST_NN_BUSY` clears and `ST_NN_RESULT_READY` sets
 4. Optional: read bins (`0x06`, `0x07`) for diagnostics
 5. Keep `CTRL_AUDIO_ENABLE` set in `0x00`
+
+## Stage-4 Training Sequence (Phoneme -> Image -> Adjust)
+
+1. Write phoneme to `0x12` and `0x15`.
+2. Write command to `0x13` with bits:
+	- `bit0` (`0x01`) = generate 40x100 image from phoneme
+	- `bit2` (`0x04`) = reset image pointer (optional)
+3. Read image rows:
+	- Set `0x10` to line index (0..99)
+	- Read 40 bytes from `0x11`
+4. Evaluate through `Speech_Process_8bit_relu` channel 2.
+5. If match < 80%:
+	- Write score to `0x14`
+	- Write target phoneme to `0x15`
+	- Write `0x02` to `0x13` (one backprop step)

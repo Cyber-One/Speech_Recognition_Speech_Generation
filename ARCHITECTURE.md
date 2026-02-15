@@ -13,7 +13,8 @@ Convert compact spectral/feature information back into an audio-like 16 kHz wave
 2. Core 0 stores those bytes in a 41-byte input buffer.
 3. Stage 3 triggers NN inference by writing register `0x04 = 1`.
 4. Core 1 computes 40-bin magnitudes.
-5. Core 0 consumes 40 bins and synthesizes one 8-bit sample every 62.5 µs (16 kHz).
+5. Core 0 converts one image line (40 bins) into a 256-sample audio block.
+6. Core 0 outputs one 8-bit sample every 62.5 µs (16 kHz).
 6. Sample is output on GPIO 0-7 as a parallel 8-bit DAC value.
 
 ## DAC Hardware Layer (R-2R Ladder)
@@ -77,20 +78,20 @@ Both projects use the same low-level design pattern:
 
 ## Spectral Reconstruction Strategy
 
-Current scaffold uses additive synthesis:
+Current scaffold uses a per-line inverse-transform style renderer:
 
-- Each of the 40 bins maps to a center frequency from 500 Hz in 125 Hz steps.
-- A phase accumulator per bin advances each sample.
-- Final sample is the sum of scaled sine components.
+- Each 40-bin line is treated as a compact spectrum for one 16 ms frame.
+- The firmware renders a 256-sample time-domain block from that spectrum.
+- Audio output steps through the rendered block at 16 kHz.
 
-This gives a simple and understandable "inverse spectrum" path for learning.
+This keeps timing aligned to the 40x100 image model while remaining lightweight on RP2040.
 
 ## How This Relates to FFT
 
 Stage 1 produced 40 bins from a 256-point FFT in the 500-5500 Hz band.
 This stage reconstructs a time-domain signal from those bins.
 
-For advanced implementations, you can replace additive synthesis with a true overlap-add iFFT pipeline.
+For advanced implementations, you can extend this to overlap-add windows and richer phase modeling.
 
 ## Suggested Learning Path
 
