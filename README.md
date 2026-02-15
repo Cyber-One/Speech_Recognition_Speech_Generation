@@ -71,6 +71,48 @@ In addition to speech output, this stage is part of the interactive vocabulary-l
 
 Use these pins with an R-2R resistor ladder or weighted resistor DAC network, then route into an audio amplifier/filter.
 
+## Beginner R-2R DAC Wiring (8-bit, GitHub-friendly diagram)
+
+Use a simple **R-2R ladder** so GPIO 0-7 become one analog output.
+
+Recommended starter values:
+
+- `R = 10 kΩ`
+- `2R = 20 kΩ`
+
+ASCII concept diagram (MSB on left, LSB on right):
+
+```txt
+GPIO7 (MSB) --R--+--2R--+--2R--+--2R--+--2R--+--2R--+--2R--+--2R--+----> DAC_OUT
+                 |       |       |       |       |       |       |       |
+GPIO6 -----------R-------+       |       |       |       |       |       |
+                         |       |       |       |       |       |       |
+GPIO5 -------------------R-------+       |       |       |       |       |
+                                 |       |       |       |       |       |
+GPIO4 ---------------------------R-------+       |       |       |       |
+                                         |       |       |       |       |
+GPIO3 -----------------------------------R-------+       |       |       |
+                                                 |       |       |       |
+GPIO2 -------------------------------------------R-------+       |       |
+                                                         |       |       |
+GPIO1 ---------------------------------------------------R-------+       |
+                                                                 |       |
+GPIO0 (LSB) -----------------------------------------------------R-------+
+
+Ladder end termination: final 2R to GND
+```
+
+Practical analog output chain for robots:
+
+1. `DAC_OUT` → small RC low-pass filter (for example 1 kΩ + 10 nF)
+2. Filter output → audio amplifier input (or powered speaker module)
+3. Keep grounds shared between Pico and amplifier
+
+Safety note for beginners:
+
+- Do **not** connect speaker directly to GPIO pins.
+- Always use the resistor network first, then an amplifier/buffer stage.
+
 ---
 
 ## Register Control Interface

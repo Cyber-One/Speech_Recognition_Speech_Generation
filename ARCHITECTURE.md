@@ -16,6 +16,22 @@ Convert compact spectral/feature information back into an audio-like 16 kHz wave
 5. Core 0 consumes 40 bins and synthesizes one 8-bit sample every 62.5 µs (16 kHz).
 6. Sample is output on GPIO 0-7 as a parallel 8-bit DAC value.
 
+## DAC Hardware Layer (R-2R Ladder)
+
+The firmware outputs an 8-bit value on GPIO 0-7. To turn that into analog voltage, use an external resistor DAC.
+
+Recommended beginner setup:
+
+- R-2R ladder using `R = 10 kΩ`, `2R = 20 kΩ`
+- `GPIO7` = most significant bit, `GPIO0` = least significant bit
+- Ladder analog output -> simple RC low-pass filter -> audio amplifier
+
+Why this matters:
+
+- GPIO pins are digital (only HIGH/LOW)
+- The ladder combines weighted bit voltages into one analog-like level
+- The RC filter smooths high-frequency stepping noise before amplification
+
 ## Why Two Cores?
 
 - I2C can be bursty and asynchronous.

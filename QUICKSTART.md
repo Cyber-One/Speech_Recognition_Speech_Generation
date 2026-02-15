@@ -29,6 +29,31 @@ picotool load build/Speech_Generation.uf2 -fx
 - GPIO 0..7 = DAC bits 0..7
 - Connect through resistor DAC network (R-2R or weighted)
 
+### Recommended R-2R wiring (beginner)
+
+- Use `R = 10 kΩ`, `2R = 20 kΩ`
+- GPIO7 is MSB, GPIO0 is LSB
+- Ladder output goes to `DAC_OUT`
+- Add RC filter before amplifier input
+
+```txt
+GPIO7 --R--+--2R--+--2R--+--2R--+--2R--+--2R--+--2R--+--2R--+--> DAC_OUT
+GPIO6 --R--+      |      |      |      |      |      |      |
+GPIO5 --R--+------+------+------+------+------+------+------+
+GPIO4 --R--+------+------+------+------+------+------+------+
+GPIO3 --R--+------+------+------+------+------+------+------+
+GPIO2 --R--+------+------+------+------+------+------+------+
+GPIO1 --R--+------+------+------+------+------+------+------+
+GPIO0 --R--+------+------+------+------+------+------+------+
+
+end of ladder: 2R to GND
+```
+
+Suggested analog stage:
+
+- `DAC_OUT` → `1 kΩ` series resistor → amplifier input
+- Amplifier input to GND with `10 nF` capacitor (simple low-pass)
+
 ## 4) Sanity Check Over Serial
 
 At boot, USB serial should print:
